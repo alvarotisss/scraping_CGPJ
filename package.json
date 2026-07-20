@@ -1,0 +1,23 @@
+{
+  "name": "scraping_sentencias_cgpj",
+  "version": "1.0.0",
+  "description": "Scraper para descargar sentencias judiciales desde el buscador del CGPJ",
+  "main": "dist/index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "ts-node src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "start:build": "node dist/index.js"
+  },
+  "dependencies": {
+    "dotenv": "^17.4.2",
+    "exceljs": "^4.4.0",
+    "playwright": "^1.61.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.1.0",
+    "ts-node": "^10.9.2",
+    "typescript": "^6.0.3"
+  }
+}

@@ -12,6 +12,10 @@ export class CgpjScraper {
   private page?: Page;
   private totalProcessed = 0;
 
+  private cancelRequested = false;
+  private pendingRows: SentenciaRow[] = [];
+  private cancelResolvers: Array<() => void> = [];
+
   async init(): Promise<void> {
     logger.info("Inicializando navegador...");
 
@@ -50,13 +54,83 @@ export class CgpjScraper {
     await this.browser?.close().catch(() => undefined);
   }
 
+  requestCancel(): void {
+    if (this.cancelRequested) {
+      return;
+    }
+
+    this.cancelRequested = true;
+
+    logger.warn(
+      "Cancelación marcada. Se terminará la operación actual y se guardará el Excel."
+    );
+
+    for (const resolve of this.cancelResolvers) {
+      resolve();
+    }
+
+    this.cancelResolvers = [];
+  }
+
+  isCancelRequested(): boolean {
+    return this.cancelRequested;
+  }
+
+  async flushPendingRows(): Promise<void> {
+    if (this.pendingRows.length === 0) {
+      return;
+    }
+
+    const rowsToFlush = [...this.pendingRows];
+    this.pendingRows = [];
+
+    await excelService.appendSentenciaRows(rowsToFlush);
+
+    logger.info(`Filas pendientes guardadas en Excel: ${rowsToFlush.length}`);
+  }
+
   async run(): Promise<void> {
     await this.openPage();
+
+    if (this.cancelRequested) {
+      return;
+    }
+
     await this.closeLegalModal();
+
+    if (this.cancelRequested) {
+      return;
+    }
+
     await this.setRowsPerPageBeforeUserSearch();
+
+    if (this.cancelRequested) {
+      return;
+    }
+
     await this.waitForUserSubmitAndResults();
+
+    if (this.cancelRequested) {
+      return;
+    }
+
     await this.ensureResultsPerPageMax();
+
+    if (this.cancelRequested) {
+      return;
+    }
+
     await this.processAllPages();
+  }
+
+  private waitForCancelSignal(): Promise<void> {
+    if (this.cancelRequested) {
+      return Promise.resolve();
+    }
+
+    return new Promise((resolve) => {
+      this.cancelResolvers.push(resolve);
+    });
   }
 
   private async launchEdge(): Promise<void> {
@@ -151,7 +225,9 @@ export class CgpjScraper {
 
     const rowsPerPage = Math.max(1, CONFIG.cgpjResultsPerPage);
 
-    logger.info(`Configurando resultados por página antes de la búsqueda manual: ${rowsPerPage}`);
+    logger.info(
+      `Configurando resultados por página antes de la búsqueda manual: ${rowsPerPage}`
+    );
 
     await page.evaluate((value) => {
       const input = document.querySelector<HTMLInputElement>(
@@ -180,17 +256,28 @@ export class CgpjScraper {
     logger.info("Rellena manualmente los filtros en la web del CGPJ.");
     logger.info("Cuando termines, pulsa el botón Buscar de la propia web.");
     logger.info("El scraper continuará automáticamente cuando detecte resultados.");
+    logger.info("Puedes pulsar Ctrl+C para cancelar de forma controlada.");
     logger.info("==================================================");
 
     const timeout = CONFIG.userFilterTimeoutMs;
 
-    await page
+    const resultPromise = page
       .locator("#jurisprudenciaresults_searchresults .searchresult.doc")
       .first()
       .waitFor({
         state: "attached",
         timeout
-      });
+      })
+      .then(() => "RESULTS" as const);
+
+    const cancelPromise = this.waitForCancelSignal().then(() => "CANCELLED" as const);
+
+    const outcome = await Promise.race([resultPromise, cancelPromise]);
+
+    if (outcome === "CANCELLED") {
+      logger.warn("Cancelación detectada mientras se esperaba la búsqueda del usuario.");
+      return;
+    }
 
     const resultCount = await page
       .locator("#jurisprudenciaresults_searchresults .searchresult.doc")
@@ -226,6 +313,26 @@ export class CgpjScraper {
 
     logger.info(`Asegurando resultados por página en pantalla: ${targetValue}`);
 
+    const currentValue = await page
+      .locator("#frmFilterjurisprudencia_cboresults")
+      .evaluate((select) => (select as HTMLSelectElement).value)
+      .catch(() => "");
+
+    logger.info(`Valor actual del selector de resultados por página: ${currentValue}`);
+
+    if (currentValue === targetValue) {
+      const resultCount = await page
+        .locator("#jurisprudenciaresults_searchresults .searchresult.doc")
+        .count()
+        .catch(() => 0);
+
+      logger.info(
+        `El selector ya estaba en ${targetValue}. Resultados visibles: ${resultCount}`
+      );
+
+      return;
+    }
+
     const firstReferenceBefore = await page
       .locator("#jurisprudenciaresults_searchresults .searchresult.doc")
       .first()
@@ -241,17 +348,15 @@ export class CgpjScraper {
         return;
       }
 
-      if (select.value !== value) {
-        select.value = value;
-        select.dispatchEvent(new Event("change", { bubbles: true }));
+      select.value = value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
 
-        const win = window as unknown as {
-          ordenar?: (tab: string, reset: boolean) => void;
-        };
+      const win = window as unknown as {
+        ordenar?: (tab: string, reset: boolean) => void;
+      };
 
-        if (typeof win.ordenar === "function") {
-          win.ordenar("jurisprudencia", true);
-        }
+      if (typeof win.ordenar === "function") {
+        win.ordenar("jurisprudencia", true);
       }
     }, targetValue);
 
@@ -272,10 +377,14 @@ export class CgpjScraper {
         },
         firstReferenceBefore,
         {
-          timeout: CONFIG.actionTimeoutMs
+          timeout: 15000
         }
       )
-      .catch(() => undefined);
+      .catch(() => {
+        logger.warn(
+          "No se detectó cambio de primera referencia tras ajustar resultados por página. Se continúa igualmente."
+        );
+      });
 
     await page
       .locator("#jurisprudenciaresults_searchresults .searchresult.doc")
@@ -298,11 +407,23 @@ export class CgpjScraper {
     let currentPageNumber = 1;
 
     while (true) {
+      if (this.cancelRequested) {
+        logger.warn("Cancelación solicitada antes de procesar nueva página.");
+        break;
+      }
+
       logger.info("==================================================");
       logger.info(`Procesando página ${currentPageNumber}`);
       logger.info("==================================================");
 
       await this.processCurrentResultsPage(currentPageNumber);
+
+      await this.flushPendingRows();
+
+      if (this.cancelRequested) {
+        logger.warn("Cancelación solicitada. No se pasa a la siguiente página.");
+        break;
+      }
 
       if (CONFIG.cgpjMaxPages > 0 && currentPageNumber >= CONFIG.cgpjMaxPages) {
         logger.info(`CGPJ_MAX_PAGES=${CONFIG.cgpjMaxPages}. Se detiene el proceso.`);
@@ -348,9 +469,14 @@ export class CgpjScraper {
 
     logger.info(`Sentencias visibles en página ${pageNumber}: ${totalRows}`);
 
-    const processedRows: SentenciaRow[] = [];
-
     for (let rowIndex = 0; rowIndex < totalRows; rowIndex++) {
+      if (this.cancelRequested) {
+        logger.warn(
+          "Cancelación solicitada. Se detiene el procesamiento de la página actual."
+        );
+        break;
+      }
+
       if (
         CONFIG.cgpjMaxResults > 0 &&
         this.totalProcessed >= CONFIG.cgpjMaxResults
@@ -362,6 +488,7 @@ export class CgpjScraper {
       }
 
       let sentencia: SentenciaRow | undefined;
+      let documentPage: Page | undefined;
 
       try {
         sentencia = await this.extractResultData(rowIndex, pageNumber);
@@ -377,24 +504,44 @@ export class CgpjScraper {
           sentencia.archivoDescargado = "";
           sentencia.observaciones = "Descarga desactivada por configuración.";
 
-          processedRows.push(sentencia);
+          this.pendingRows.push(sentencia);
           this.totalProcessed++;
+
+          await this.flushPendingRows();
 
           await sleep(CONFIG.cgpjWaitBetweenRowsMs);
           continue;
         }
 
-        const downloadResult = await cgpjDownloadService.downloadSentencia(
-          page,
-          sentencia
-        );
+        const startTime = Date.now();
+
+        documentPage = await this.openDocumentWindowFromResult(rowIndex);
+
+        const downloadResult =
+          await cgpjDownloadService.downloadSentenciaFromDocumentPage(
+            documentPage,
+            sentencia
+          );
+
+        const elapsedSeconds = ((Date.now() - startTime) / 1000).toFixed(2);
 
         sentencia.descargado = downloadResult.status;
         sentencia.archivoDescargado = downloadResult.fileName;
-        sentencia.observaciones = downloadResult.observaciones;
+        sentencia.observaciones = `${downloadResult.observaciones} Tiempo descarga: ${elapsedSeconds}s`;
 
-        processedRows.push(sentencia);
+        this.pendingRows.push(sentencia);
         this.totalProcessed++;
+
+        await this.flushPendingRows();
+
+        logger.info(
+          `Sentencia procesada y registrada en Excel. Tiempo: ${elapsedSeconds}s`
+        );
+
+        if (this.cancelRequested) {
+          logger.warn("Cancelación solicitada tras guardar la sentencia actual.");
+          break;
+        }
 
         await sleep(CONFIG.cgpjWaitBetweenRowsMs);
       } catch (error) {
@@ -405,18 +552,115 @@ export class CgpjScraper {
         if (sentencia) {
           sentencia.descargado = "ERROR";
           sentencia.observaciones = message;
-          processedRows.push(sentencia);
+
+          this.pendingRows.push(sentencia);
           this.totalProcessed++;
+
+          await this.flushPendingRows();
+        }
+
+        if (this.cancelRequested) {
+          logger.warn(
+            "Cancelación solicitada después de un error. Se detiene la página actual."
+          );
+          break;
         }
 
         await sleep(CONFIG.cgpjWaitBetweenRowsMs);
+      } finally {
+        if (documentPage && !documentPage.isClosed()) {
+          logger.info("Cerrando ventana del documento...");
+          await documentPage.close().catch(() => undefined);
+        }
       }
     }
+  }
 
-    if (processedRows.length > 0) {
-      await excelService.appendSentenciaRows(processedRows);
-      logger.info(`Filas añadidas al Excel: ${processedRows.length}`);
+  private async openDocumentWindowFromResult(rowIndex: number): Promise<Page> {
+    const page = this.getPage();
+
+    if (!this.context) {
+      throw new Error("El contexto de Playwright no está inicializado.");
     }
+
+    const row = page
+      .locator("#jurisprudenciaresults_searchresults .searchresult.doc")
+      .nth(rowIndex);
+
+    await row.waitFor({
+      state: "attached",
+      timeout: CONFIG.actionTimeoutMs
+    });
+
+    const openInNewWindowLink = row
+      .locator(".title a.new-button[data-link*='/openDocument/']")
+      .first();
+
+    const fallbackLink = row
+      .locator(".title a[id^='ref-'][href*='/openDocument/']")
+      .first();
+
+    const hasNewWindowLink = await openInNewWindowLink
+      .count()
+      .then((count) => count > 0)
+      .catch(() => false);
+
+    const linkToClick = hasNewWindowLink ? openInNewWindowLink : fallbackLink;
+
+    await linkToClick.waitFor({
+      state: "attached",
+      timeout: CONFIG.actionTimeoutMs
+    });
+
+    logger.info("Abriendo documento en nueva ventana desde la lista de resultados...");
+
+    const newPagePromise = this.context.waitForEvent("page", {
+      timeout: CONFIG.actionTimeoutMs
+    });
+
+    await linkToClick.click({
+      force: true
+    });
+
+    const documentPage = await newPagePromise;
+
+    await documentPage.waitForLoadState("domcontentloaded", {
+      timeout: CONFIG.actionTimeoutMs
+    });
+
+    await documentPage
+      .waitForLoadState("networkidle", {
+        timeout: 20000
+      })
+      .catch(() => undefined);
+
+    await this.closeLegalModalInDocumentPage(documentPage);
+
+    logger.info(`Ventana del documento abierta: ${documentPage.url()}`);
+
+    return documentPage;
+  }
+
+  private async closeLegalModalInDocumentPage(documentPage: Page): Promise<void> {
+    const closeButton = documentPage.locator(".modal-content button.close").first();
+
+    const visible = await closeButton
+      .isVisible({
+        timeout: 3000
+      })
+      .catch(() => false);
+
+    if (!visible) {
+      return;
+    }
+
+    logger.info("Cerrando aviso legal dentro de la ventana del documento...");
+
+    await closeButton.click({
+      force: true
+    });
+
+    await sleep(500);
   }
 
   private async extractResultData(

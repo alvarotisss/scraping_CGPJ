@@ -31,17 +31,61 @@ async function main(): Promise<void> {
 
   const scraper = new CgpjScraper();
 
+  setupGracefulShutdown(scraper);
+
   try {
     await scraper.init();
     await scraper.run();
 
-    logger.info("Proceso finalizado correctamente.");
+    if (scraper.isCancelRequested()) {
+      logger.warn("Proceso cancelado por el usuario de forma controlada.");
+    } else {
+      logger.info("Proceso finalizado correctamente.");
+    }
   } catch (error) {
-    logger.error(getErrorMessage(error));
-    process.exitCode = 1;
+    if (scraper.isCancelRequested()) {
+      logger.warn(`Proceso cancelado por el usuario: ${getErrorMessage(error)}`);
+    } else {
+      logger.error(getErrorMessage(error));
+      process.exitCode = 1;
+    }
   } finally {
+    logger.info("Guardando filas pendientes en Excel antes de cerrar...");
+    await scraper.flushPendingRows();
+
+    logger.info("Cerrando navegador...");
     await scraper.close();
+
+    logger.info("Cierre finalizado.");
   }
 }
 
+function setupGracefulShutdown(scraper: CgpjScraper): void {
+  let alreadyRequested = false;
+
+  const handler = (signal: NodeJS.Signals): void => {
+    if (alreadyRequested) {
+      logger.error(
+        `Se ha recibido ${signal} por segunda vez. Forzando cierre inmediato.`
+      );
+
+      process.exit(130);
+    }
+
+    alreadyRequested = true;
+
+    logger.warn("==================================================");
+    logger.warn(`Se ha recibido ${signal}. Cancelación solicitada.`);
+    logger.warn("El scraper terminará la operación actual, guardará el Excel y cerrará.");
+    logger.warn("Si quieres forzar cierre inmediato, pulsa Ctrl+C otra vez.");
+    logger.warn("==================================================");
+
+    scraper.requestCancel();
+  };
+
+  process.once("SIGINT", handler);
+  process.once("SIGTERM", handler);
+}
+
 main();
+``
